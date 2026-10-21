@@ -3,11 +3,9 @@
 # File    : ctlabs-terraform/scripts/vault_oidc_setup.py
 # Purpose : Automates the "One-time Vault Setup" steps in
 #           ctlabs/docs/ctlabs.docs.vault.gcp.wif.md for GCP Workload Identity
-#           Federation. Run this where the `vault` CLI is installed and
-#           already authenticated (e.g. inside the ansible/ctrl container) -
-#           it never touches GCP itself, only Vault's identity/oidc engine.
+#           Federation using the Python `hvac` module.
 #
-#           Safe to re-run: every `vault write` here is a full idempotent
+#           Safe to re-run: every operation here is a full idempotent
 #           upsert of the same fields. Pass --cleanup to tear down what this
 #           script created instead.
 # -----------------------------------------------------------------------------
@@ -15,17 +13,9 @@ import argparse
 import base64
 import json
 import os
-import ssl
-import subprocess
 import sys
-import urllib.request
-
-
-def run_vault(args, env, check=True):
-    result = subprocess.run(["vault"] + args, capture_output=True, text=True, env=env)
-    if check and result.returncode != 0:
-        sys.exit(f"vault {' '.join(args)} failed:\n{result.stderr.strip()}")
-    return result
+import hvac
+import urllib3
 
 
 def decode_jwt_claims(token):
@@ -34,11 +24,31 @@ def decode_jwt_claims(token):
     return json.loads(base64.urlsafe_b64decode(padded))
 
 
-def fetch_jwks(vault_addr, insecure):
-    ctx = ssl._create_unverified_context() if insecure else None
-    url = f"{vault_addr.rstrip('/')}/v1/identity/oidc/.well-known/keys"
-    with urllib.request.urlopen(url, context=ctx, timeout=10) as resp:
-        return resp.read()
+def get_vault_client(args):
+    vault_addr = args.vault_addr or os.environ.get("VAULT_ADDR")
+    if not vault_addr:
+        sys.exit("VAULT_ADDR not set - pass --vault-addr or export it first")
+
+    token = os.environ.get("VAULT_TOKEN")
+    if not token:
+        sys.exit("VAULT_TOKEN not set - run `vault login` first (or export VAULT_TOKEN)")
+
+    insecure = args.insecure or os.environ.get("VAULT_SKIP_VERIFY", "").strip().lower() in ("1", "true", "yes")
+
+    if insecure:
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+    try:
+        client = hvac.Client(
+            url=vault_addr,
+            token=token,
+            verify=not insecure,
+        )
+        if not client.is_authenticated():
+            sys.exit("Authentication failed: provided VAULT_TOKEN is invalid or expired.")
+        return client, vault_addr, insecure
+    except Exception as e:
+        sys.exit(f"Failed to initialize Vault client: {e}")
 
 
 def confirm(prompt, assume_yes):
@@ -47,46 +57,54 @@ def confirm(prompt, assume_yes):
     return input(f"{prompt} [y/N] ").strip().lower() == "y"
 
 
-def build_env(args):
-    env = os.environ.copy()
-    if args.vault_addr:
-        env["VAULT_ADDR"] = args.vault_addr
-    insecure = args.insecure or env.get("VAULT_SKIP_VERIFY", "").strip().lower() in ("1", "true", "yes")
-    if insecure:
-        env["VAULT_SKIP_VERIFY"] = "true"
-
-    if not env.get("VAULT_ADDR"):
-        sys.exit("VAULT_ADDR not set - pass --vault-addr or export it first")
-    if "VAULT_TOKEN" not in env:
-        sys.exit("VAULT_TOKEN not set - run `vault login` first (or export VAULT_TOKEN)")
-    return env, insecure
-
-
 def setup(args):
-    env, insecure = build_env(args)
-    vault_addr = env["VAULT_ADDR"]
+    client, vault_addr, insecure = get_vault_client(args)
 
     print(f"1. Pinning OIDC issuer to {args.issuer}")
-    run_vault(["write", "identity/oidc/config", f"issuer={args.issuer}"], env)
+    try:
+        client.adapter.post(
+            "/v1/identity/oidc/config",
+            json={"issuer": args.issuer}
+        )
+    except Exception as e:
+        sys.exit(f"Failed to configure OIDC issuer: {e}")
 
     print(f"2. Ensuring signing key '{args.key_name}'")
-    run_vault([
-        "write", f"identity/oidc/key/{args.key_name}",
-        "allowed_client_ids=*",
-        f"rotation_period={args.rotation_period}",
-        f"verification_ttl={args.verification_ttl}",
-    ], env)
+    try:
+        client.adapter.post(
+            f"/v1/identity/oidc/key/{args.key_name}",
+            json={
+                "allowed_client_ids": ["*"],
+                "rotation_period": args.rotation_period,
+                "verification_ttl": args.verification_ttl,
+            }
+        )
+    except Exception as e:
+        sys.exit(f"Failed to configure OIDC key '{args.key_name}': {e}")
 
     print(f"3. Ensuring role '{args.role_name}' (client_id={args.client_id})")
-    role_args = [
-        "write", f"identity/oidc/role/{args.role_name}",
-        f"key={args.key_name}", f"ttl={args.token_ttl}", f"client_id={args.client_id}",
-    ]
-    run_vault(role_args, env)
+    try:
+        client.adapter.post(
+            f"/v1/identity/oidc/role/{args.role_name}",
+            json={
+                "key": args.key_name,
+                "ttl": args.token_ttl,
+                "client_id": args.client_id,
+            }
+        )
+    except Exception as e:
+        sys.exit(f"Failed to configure OIDC role '{args.role_name}': {e}")
 
     print("4. Reading a test token to confirm claims")
-    token_json = run_vault(["read", "-format=json", f"identity/oidc/token/{args.role_name}"], env).stdout
-    token = json.loads(token_json)["data"]["token"]
+    try:
+        token_resp = client.adapter.get(f"/v1/identity/oidc/token/{args.role_name}")
+        if isinstance(token_resp, dict):
+            token = token_resp["data"]["token"]
+        else:
+            token = token_resp.json()["data"]["token"]
+    except Exception as e:
+        sys.exit(f"Failed to read test token for role '{args.role_name}': {e}")
+
     claims = decode_jwt_claims(token)
     print(json.dumps(claims, indent=2))
     print(f"\n>>> sub claim (bind this in the GCP IAM policy): {claims['sub']}")
@@ -96,8 +114,16 @@ def setup(args):
     )
 
     print(f"\n5. Fetching JWKS -> {args.jwks_out}")
-    with open(args.jwks_out, "wb") as f:
-        f.write(fetch_jwks(vault_addr, insecure))
+    try:
+        jwks_resp = client.adapter.get("/v1/identity/oidc/.well-known/keys")
+        if isinstance(jwks_resp, dict):
+            jwks_content = json.dumps(jwks_resp).encode("utf-8")
+        else:
+            jwks_content = jwks_resp.content
+        with open(args.jwks_out, "wb") as f:
+            f.write(jwks_content)
+    except Exception as e:
+        sys.exit(f"Failed to fetch JWKS: {e}")
 
     print(
         "\nDone. On the GCP side, run (same --pool-id/--provider-id as used above):\n"
@@ -108,7 +134,7 @@ def setup(args):
 
 
 def cleanup(args):
-    env, _ = build_env(args)
+    client, _, _ = get_vault_client(args)
 
     print(f"This will delete:\n  identity/oidc/role/{args.role_name}\n  identity/oidc/key/{args.key_name}")
     if args.reset_issuer:
@@ -117,16 +143,25 @@ def cleanup(args):
         sys.exit("Aborted.")
 
     print(f"1. Deleting role '{args.role_name}' (must go before the key - Vault won't delete a key still in use)")
-    result = run_vault(["delete", f"identity/oidc/role/{args.role_name}"], env, check=False)
-    print("   done" if result.returncode == 0 else f"   skipped: {result.stderr.strip()}")
+    try:
+        client.adapter.delete(f"/v1/identity/oidc/role/{args.role_name}")
+        print("    done")
+    except Exception as e:
+        print(f"    skipped: {e}")
 
     print(f"2. Deleting key '{args.key_name}'")
-    result = run_vault(["delete", f"identity/oidc/key/{args.key_name}"], env, check=False)
-    print("   done" if result.returncode == 0 else f"   skipped: {result.stderr.strip()}")
+    try:
+        client.adapter.delete(f"/v1/identity/oidc/key/{args.key_name}")
+        print("    done")
+    except Exception as e:
+        print(f"    skipped: {e}")
 
     if args.reset_issuer:
         print("3. Resetting identity/oidc/config issuer to default")
-        run_vault(["write", "identity/oidc/config", "issuer="], env)
+        try:
+            client.adapter.post("/v1/identity/oidc/config", json={"issuer": ""})
+        except Exception as e:
+            sys.exit(f"Failed to reset OIDC issuer: {e}")
     else:
         print("3. Leaving identity/oidc/config issuer as-is (pass --reset-issuer to clear it - "
               "it's a global setting other roles may depend on)")
