@@ -49,7 +49,7 @@ firewall:
       # VPN listeners on the gateway
       - name : net1-openvpn-in
         proto: udp
-        ports: [1194]
+        ports: [1194,1195]
         src  : [0.0.0.0/0]
       - name : net1-wireguard-in
         proto: udp
@@ -65,7 +65,7 @@ firewall:
         dst  : [0.0.0.0/0]
       - name : net1-default-udp
         proto: udp
-        ports: [53,123,1194]
+        ports: [53,123,1194,1195]
         dst  : [0.0.0.0/0]
       - name : net1-default-icmp
         proto: icmp
