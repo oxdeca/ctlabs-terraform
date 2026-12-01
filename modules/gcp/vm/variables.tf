@@ -20,6 +20,7 @@ variable vms {
     ipv4      = optional(string)
     type      = optional(string, "e2-micro")
     nat       = optional(bool, false)
+    forward   = optional(bool, false)
     nested    = optional(bool, false)
     protected = optional(bool, false)
     oslogin   = optional(bool, false)

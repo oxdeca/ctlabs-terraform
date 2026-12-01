@@ -1,0 +1,63 @@
+---
+
+# -----------------------------------------------------------------------------
+# File        : ctlabs-terraform/cloud01/config.yml
+# Description : Lab-owned infrastructure for the cloud01 lab.
+#               Workload VMs and static VPC routes only — network, firewall,
+#               and gateway live in ../shared/.
+#
+#               Labels: ctlabs_lab=cloud01 on all resources so lab teardown
+#               can reap by label. Routes use cloud01- prefix (no GCP labels
+#               on routes).
+# -----------------------------------------------------------------------------
+
+defaults:
+  zone: &default_zone us-east1-c
+  labels: &default_labels
+    ctlabs_created : true
+    ctlabs_lab     : cloud01
+    owner          : ctlabs_admin
+  spot: &default_spot
+    action : STOP
+    ttl    : 4 # in hours
+  disks: &default_disks
+    boot:
+
+project:
+  name      : ctlabs-dev-standalone
+  id        : ctlabs-dev-standalone
+  zone      : *default_zone
+
+vms:
+  # Cloud workload node — sits behind the gateway on the tunneled subnet.
+  - name     : cloud1
+    domain   : gcp.ctlabs.internal
+    type     : e2-micro
+    zone     : *default_zone
+    image    : debian-12-bookworm-v20260310
+    ssh_keys : |
+      ${ssh_keys}
+    network  : net1-sub1
+    ipv4     : 192.168.45.11
+    nat      : true
+    restart  : true
+    spot     : *default_spot
+    disks    : *default_disks
+    labels   :
+      <<          : *default_labels
+      ctlabs_role : node
+
+# -----------------------------------------------------------------------------
+# Static VPC routes (cloud -> lab). Required: the VPC does not learn routes
+# from BGP. next_hop_instance = gateway VM from shared state.
+# Named with cloud01- prefix for teardown-by-name (routes have no GCP labels).
+# -----------------------------------------------------------------------------
+routes:
+  - name    : cloud01-to-lab-data
+    network : net1
+    dest    : 192.168.10.0/24
+    prio    : 800
+  - name    : cloud01-to-lab-mgmt
+    network : net1
+    dest    : 192.168.99.0/24
+    prio    : 800

@@ -82,6 +82,7 @@ resource "google_compute_instance" "vm" {
   zone                      = each.value.zone
   allow_stopping_for_update = each.value.restart
   deletion_protection       = each.value.protected
+  can_ip_forward            = each.value.forward
   labels                    = merge(local.defaults.labels, try(each.value.labels, {}))
   tags                      = distinct(try(each.value.tags, []))
 

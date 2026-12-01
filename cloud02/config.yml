@@ -1,0 +1,52 @@
+---
+
+# -----------------------------------------------------------------------------
+# File        : ctlabs-terraform/cloud02/config.yml
+# -----------------------------------------------------------------------------
+
+defaults:
+  zone: &default_zone us-east1-c
+  labels: &default_labels
+    ctlabs_created : true
+    ctlabs_lab     : cloud02
+    owner          : ctlabs_admin
+  spot: &default_spot
+    action : STOP
+    ttl    : 4
+  disks: &default_disks
+    boot:
+
+project:
+  name : ctlabs-dev-standalone
+  id   : ctlabs-dev-standalone
+  zone : *default_zone
+
+vms:
+  # Cloud workload VM — standard host behind the gateway
+  - name     : cloud1
+    domain   : gcp.ctlabs.internal
+    type     : e2-micro
+    zone     : *default_zone
+    image    : debian-12-bookworm-v20260310
+    ssh_keys : |
+      ${ssh_keys}
+    network  : net1-sub1
+    ipv4     : 192.168.45.11
+    nat      : true
+    restart  : true
+    spot     : *default_spot
+    disks    : *default_disks
+    labels   :
+      <<          : *default_labels
+      ctlabs_role : node
+
+# Static VPC routes directing lab-destined packets to gcp-gw
+routes:
+  - name    : cloud02-to-lab-data
+    network : net1
+    dest    : 192.168.10.0/24
+    prio    : 800
+  - name    : cloud02-to-lab-mgmt
+    network : net1
+    dest    : 192.168.99.0/24
+    prio    : 800
